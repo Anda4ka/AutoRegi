@@ -693,6 +693,13 @@ def do_submit(
         time.sleep(random.uniform(max(0.0, min_delay), max_delay))
     _http_rate_limiter.acquire()
     with _submit_pool:
+        if queue_context and bot_db.is_project_runtime_disabled(project.id):
+            return {
+                "status": "SKIPPED",
+                "detail": "project disabled by admin",
+                "skip_record": True,
+                "project_disabled": True,
+            }
         result = project.submit(
             fields,
             proxies=proxies,

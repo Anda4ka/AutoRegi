@@ -584,7 +584,7 @@ def finish_job(
 
 def request_cancel(job_id: int, *, detail: str = "cancel requested") -> bool:
     """Cooperative cancel. A queued job dies here; a running one is flagged
-    and stops between rows (the owner reads cancel_requested on progress)."""
+    and stops between rows when the owner reads cancel_requested."""
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
