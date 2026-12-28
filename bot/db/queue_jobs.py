@@ -651,12 +651,14 @@ def mark_row_done(
     *,
     status: str = "done",
     error: str = "",
+    counter: str | None = None,
 ) -> bool:
-    """Fenced row outcome. A worker that lost the lease cannot record it.
+    """Settle a row and, if supplied, increment its job counters atomically.
 
-    The row is idempotent to rewrite for the *current* holder; the fence is
-    what stops a reclaimed worker's late HTTP answer from deciding anything.
+    Neither a duplicate settlement nor a stale lease can increment progress.
     """
+    if counter is not None and counter not in ("ok", "already", "bad", "fail"):
+        raise ValueError(f"invalid outcome counter: {counter!r}")
     with db() as conn:
         cur = conn.execute(
             "UPDATE submit_job_rows SET status=?, attempts=attempts+1, "
@@ -670,8 +672,14 @@ def mark_row_done(
                 int(job_id), owner, int(generation),
             ),
         )
+        settled = cur.rowcount > 0
+        if settled and counter is not None:
+            conn.execute(
+                f"UPDATE submit_jobs SET done=done+1, {counter}={counter}+1 WHERE id=?",
+                (int(job_id),),
+            )
         conn.commit()
-        return cur.rowcount > 0
+        return settled
 
 
 def load_job(job_id: int) -> dict | None:
