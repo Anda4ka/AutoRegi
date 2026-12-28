@@ -430,6 +430,7 @@ def _reload_runtime(*, admin_id: int | None = None) -> dict:
     bot_group_tier.invalidate()
     projs = sorted(reload_projects(), key=lambda p: (p.order, p.name.lower()))
     names = ", ".join(p.id for p in projs) or "(none)"
+    _cancel_disabled_project_jobs()
     try:
         check_new_projects()
     except Exception as exc:  # noqa: BLE001 — a reload must not fail over an alert
@@ -452,6 +453,13 @@ def _reload_runtime(*, admin_id: int | None = None) -> dict:
         "project_ids": names,
         "subscriber_ok_limit": int(config.SUBSCRIBER_OK_LIMIT),
     }
+
+
+def _cancel_disabled_project_jobs() -> None:
+    try:
+        bot_queue.cancel_jobs_for_toml_disabled(bot=_active_bot)
+    except Exception as exc:  # noqa: BLE001 — a reload must not fail over the queue
+        print(f"[queue] disabled-project cancel failed: {exc}", flush=True)
 
 
 _project_watch_stop = threading.Event()
@@ -495,6 +503,7 @@ def start_project_source_watcher(interval: float = 30.0) -> None:
                     f"[projects] auto-reloaded {len(loaded)} project modules after source change",
                     flush=True,
                 )
+                _cancel_disabled_project_jobs()
                 check_new_projects()
             except Exception as exc:
                 print(f"[projects] auto-reload failed: {exc}", flush=True)

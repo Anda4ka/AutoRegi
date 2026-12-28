@@ -227,6 +227,80 @@ def test_admin_disable_stops_running_job(monkeypatch, disable_at) -> None:
         bot_db.set_project_runtime_disabled(project.id, False, admin_id=1)
 
 
+def _write_project(root: Path, pid: str, *, enabled: bool, broken: bool = False) -> None:
+    folder = root / pid
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "project.toml").write_text(
+        f'id = "{pid}"\nenabled = {str(enabled).lower()}\n', encoding="utf-8"
+    )
+    (folder / "module.py").write_text(
+        "raise RuntimeError('boom')\n" if broken else
+        "def get_project():\n"
+        "    f = lambda *a, **k: None\n"
+        "    return dict(help_html=f, parse=f, validate=f, submit=f)\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("trigger", ["reload", "restart"])
+def test_toml_disabled_project_jobs_are_cancelled(monkeypatch, tmp_path, trigger) -> None:
+    uid = 80107
+    # Other test modules re-import `bot.*`; patch the registry `sq` is bound to.
+    registry = sq.get_project.__globals__
+    monkeypatch.setitem(registry, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr("bot.config.USER_PROJECTS_DIR", tmp_path / "user")
+    monkeypatch.setitem(registry, "_projects", {})
+    monkeypatch.setitem(registry, "_loaded", False)
+    monkeypatch.setattr(tg, "check_new_projects", lambda: [])
+    bot = FakeBot()
+    monkeypatch.setattr(tg, "_active_bot", bot, raising=False)
+    bot_db.init_db()
+    sq.init_schema()
+    sq.reset_runtime_state()
+    bot_db.ensure_user(uid, "u", "U")
+
+    ids = ("off", "kept", "broken")
+    for pid in ids:
+        _write_project(tmp_path, pid, enabled=True)
+    registry["reload_projects"]()
+    jobs = {
+        pid: sq.enqueue(
+            user_id=uid, project=registry["get_project"](pid), chat_id=uid,
+            message_id=None, rows=[{"handle": "h", "wallet": "0x" + "1" * 40}],
+        ).id
+        for pid in ids
+    }
+    bot_db.ensure_user(uid + 1, "v", "V")
+    running = sq.enqueue(
+        user_id=uid + 1, project=registry["get_project"]("off"), chat_id=uid + 1,
+        message_id=None, rows=[{"handle": "r", "wallet": "0x" + "2" * 40}],
+    ).id
+    with bot_db.db() as conn:
+        conn.execute("UPDATE submit_jobs SET status='running' WHERE id=?", (running,))
+        conn.commit()
+
+    _write_project(tmp_path, "off", enabled=False)
+    _write_project(tmp_path, "broken", enabled=True, broken=True)
+    if trigger == "reload":
+        tg._reload_runtime()
+    else:
+        registry["reload_projects"]()
+        monkeypatch.setattr(sq, "_workers_started", False)
+        monkeypatch.setattr(sq, "_bot", None)
+        monkeypatch.setattr(sq, "_submit_fn", None)
+        sq.start_workers(bot, lambda *_a: {}, n_workers=0)
+
+    off = sq.qj.load_job(jobs["off"])
+    assert off["status"] == "cancelled"
+    assert off["detail"] == "project disabled in toml"
+    assert sq.qj.job_rows(jobs["off"]) == []
+    assert sq.qj.load_job(running)["cancel_requested"] == 1
+    for pid in ("kept", "broken"):
+        assert sq.qj.load_job(jobs[pid])["status"] == "queued"
+        assert sq.qj.job_rows(jobs[pid])
+    sq.reset_runtime_state()
+
+
 def main() -> None:
     tests = [
         test_single_threaded_branch_runs,

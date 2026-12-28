@@ -40,7 +40,7 @@ from bot import tweet_urls
 from bot import user_data as user_data_mod
 from bot.http_client import is_proxy_fail_detail, log
 from bot.i18n import t
-from bot.registry import Project, get_project
+from bot.registry import Project, get_project, toml_disabled_ids
 from bot.ux import esc, progress_bar, remaining, safe_send
 
 # Own /proxy in use: after this many consecutive proxy-transport FAILs in one
@@ -1114,6 +1114,9 @@ def cancel_jobs_for_project(
         job = _cached_or_row(row)
         if qj.request_cancel(int(row["id"]), detail=detail):
             touched += 1
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.detail = detail
             log(
                 f"[queue] admin cancel job={job.id} project={pid} "
                 f"user={job.user_id}"
@@ -1132,6 +1135,21 @@ def cancel_jobs_for_project(
             _cleanup_project_job(job)
             _purge_job_soon(job.id)
     return touched
+
+
+def cancel_jobs_for_toml_disabled(*, bot=None) -> int:
+    """Soft-cancel jobs of projects switched off with `enabled = false`.
+
+    The registry does not load them, so no worker would ever claim those jobs.
+    A project that is merely missing (a module that failed to import) keeps its
+    queue.
+    """
+    open_ids = {str(row["project_id"]) for row in qj.open_jobs()}
+    return sum(
+        cancel_jobs_for_project(pid, detail="project disabled in toml", bot=bot)
+        for pid in open_ids & toml_disabled_ids()
+        if get_project(pid, allow_runtime_disabled=True) is None
+    )
 
 
 def cancel_jobs_without_own_proxies(
@@ -1917,6 +1935,10 @@ def start_workers(bot, submit_fn: SubmitFn, *, n_workers: int | None = None) -> 
         reconcile_zombie_jobs_on_boot(bot)
     except Exception as e:
         log(f"[queue] boot reconcile failed: {e}")
+    try:
+        cancel_jobs_for_toml_disabled(bot=bot)
+    except Exception as e:
+        log(f"[queue] disabled-project cancel failed: {e}")
     n = n_workers if n_workers is not None else max(1, int(config.BOT_CONCURRENCY))
     _stop.clear()
     for i in range(n):

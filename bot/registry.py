@@ -594,6 +594,26 @@ def load_projects(projects_dir: Path | None = None, *, force: bool = False) -> d
         return _load_projects_locked(projects_dir, force=force)
 
 
+def toml_disabled_ids() -> set[str]:
+    """Ids that project.toml switches off (`enabled = false`)."""
+    from bot.config import USER_PROJECTS_DIR
+
+    out: set[str] = set()
+    for root in (Path(PROJECTS_DIR), Path(USER_PROJECTS_DIR)):
+        for toml_path in root.glob("*/project.toml"):
+            folder = toml_path.parent
+            if folder.name.startswith("_"):
+                continue
+            try:
+                meta = _load_toml(toml_path)
+            except Exception as e:
+                _log(f"FAILED {folder.name}: {e}")
+                continue
+            if not meta.get("enabled", True):
+                out.add(str(meta.get("id") or folder.name))
+    return out
+
+
 def load_project_folder(project_id: str, projects_dir: Path | None = None) -> Project | None:
     """One project straight off disk, `enabled = false` included — tools only.
 
