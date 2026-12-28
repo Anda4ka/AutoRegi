@@ -147,7 +147,8 @@ plus site-specific extras.
 - **Limit / name / order / links changed** → `project.toml`.
 - **Disable:** `enabled = false` (or rename the folder with a `_` prefix).
   Prefer disabling over deleting — submissions history and dedup rows keep
-  referencing the id. Full removal: delete the folder; DB rows stay.
+  referencing the id. Queued and running jobs of a project with
+  `enabled = false` are cancelled on `/reload`, auto-reload or restart. Full removal: delete the folder; DB rows stay.
 
 ## 5. Captcha: why an empty token is forbidden
 
