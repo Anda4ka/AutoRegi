@@ -83,9 +83,9 @@ def _deadline(payment: dict) -> datetime | None:
     return created + timedelta(hours=_ttl_hours())
 
 
-def _is_due(payment: dict, now: datetime) -> bool:
+def _is_due(payment: dict, now: datetime, *, deadline: datetime | None = None) -> bool:
     last = bot_db.parse_iso(str(payment.get("last_poll_at") or ""))
-    if last is None:
+    if last is None or (deadline is not None and last <= deadline < now):
         return True
     waited = (now - last).total_seconds()
     return waited >= _backoff_for(_age_seconds(payment, now))
@@ -230,15 +230,13 @@ def poll_once(
     """One sweep over open payments. Returns counters for logs/tests."""
     now = now or datetime.now(timezone.utc)
     stats = {"checked": 0, "credited": 0, "expired": 0, "failed": 0, "skipped": 0}
-    # No cutoff on purpose. With one, a payment older than the poll window
-    # became immortal: never listed, so never polled and never marked expired,
-    # while get_open_payment_for_user kept handing the dead address to
-    # plan:buy forever. Rows past their window are closed locally below (no
-    # API call), and any row older than the cutoff always is: its deadline is
-    # at most created_at + TTL, which the cutoff (8x TTL) outlives.
+    # No cutoff: even old open payments need a final provider check.
     for payment in bot_db.list_pollable_payments(cutoff_iso="", limit=BATCH):
         payment_id = str(payment.get("payment_id") or "")
         deadline = _deadline(payment)
+        if not _is_due(payment, now, deadline=deadline):
+            stats["skipped"] += 1
+            continue
         if deadline is not None and now > deadline:
             # Past the payable window — but a `finished` verdict can land
             # after it (provider/chain race), and money already sent must not
@@ -248,6 +246,13 @@ def poll_once(
                 np_payment = payments_np.get_payment(payment_id)
             except payments_np.NowPaymentsError as exc:
                 print(f"[pay] final poll {payment_id}: {exc}", flush=True)
+                if exc.retryable:
+                    bot_db.update_payment_status(
+                        payment_id, str(payment.get("status") or "waiting"), detail=str(exc)
+                    )
+                    stats["failed"] += 1
+                    time.sleep(CALL_SPACING)
+                    continue
             if np_payment is not None:
                 stats["checked"] += 1
                 outcome = handle_status(payment, np_payment, bot=bot, send=send)
@@ -287,9 +292,6 @@ def poll_once(
                 bot, bot_db.get_payment_record(payment_id) or payment, force_new=True
             )
             stats["expired"] += 1
-            continue
-        if not _is_due(payment, now):
-            stats["skipped"] += 1
             continue
         try:
             np_payment = payments_np.get_payment(payment_id)

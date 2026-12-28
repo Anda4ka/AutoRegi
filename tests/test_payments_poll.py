@@ -174,6 +174,11 @@ def test_due_respects_last_poll() -> None:
     _assert(poll._is_due(never, now), "never polled → due")
     just = {"created_at": now.isoformat(), "last_poll_at": now.isoformat()}
     _assert(not poll._is_due(just, now), "just polled → wait")
+    deadline = now - timedelta(seconds=1)
+    _assert(poll._is_due({"created_at": now.isoformat(), "last_poll_at": deadline.isoformat()},
+                         now, deadline=deadline), "first check after deadline → due")
+    _assert(not poll._is_due(just, now, deadline=deadline),
+            "a check already made after deadline still backs off")
     stale = {
         "created_at": now.isoformat(),
         "last_poll_at": (now - timedelta(seconds=25)).isoformat(),
@@ -224,6 +229,41 @@ def test_poll_expires_past_window_with_one_final_check() -> None:
     finally:
         np.get_payment = original
     _assert("pay-old" not in calls, f"expired rows are not polled again: {calls}")
+
+
+def test_transient_final_check_retries_and_credits_finished_payment() -> None:
+    uid = 30023
+    payment_id = "pay-final-timeout"
+    _make(payment_id, uid, valid_until=_iso(days=-1))
+    calls: list[str] = []
+
+    def _get_payment(pid):
+        if pid != payment_id:
+            return _np("waiting")
+        calls.append(pid)
+        if len(calls) == 1:
+            raise np.NowPaymentsError("timed out", code="read_timeout", retryable=True)
+        return _np("finished", paid="2.0")
+
+    original, np.get_payment = np.get_payment, _get_payment
+    try:
+        stats = poll.poll_once()
+        _assert(stats["failed"] >= 1, stats)
+        row = bot_db.get_payment_record(payment_id)
+        _assert(row["status"] == "waiting", "timeout must not close the payment")
+        _assert(row["credited_at"] is None, "no subscription before confirmation")
+        last_poll = datetime.fromisoformat(row["last_poll_at"])
+        poll.poll_once(now=last_poll + timedelta(seconds=1))
+        _assert(len(calls) == 1, "final-check retries use the usual backoff")
+
+        stats = poll.poll_once(now=last_poll + timedelta(minutes=20))
+        _assert(stats["credited"] == 1, stats)
+        row = bot_db.get_payment_record(payment_id)
+        _assert(row["status"] == "finished" and row["credited_at"], row)
+        _assert(billing.is_active(uid), "provider confirmation grants the subscription")
+        _assert(len(calls) == 2, f"only the due retry fetched the payment: {calls}")
+    finally:
+        np.get_payment = original
 
 
 def test_expired_underpayment_alerts_admins() -> None:
