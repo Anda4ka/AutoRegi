@@ -46,6 +46,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,8 +67,8 @@ from webapp.state import build_state  # noqa: E402
 INDEX = Path(__file__).with_name("index.html")
 MAX_BODY = 16 * 1024
 
-# How many requests may be *inside* a handler at once. Everything above this
-# waits for a slot and is answered 503 rather than getting a thread of its own.
+# How many HTTP connection workers a server may run, including connections
+# that have not sent a request yet.
 #
 # The number matters more here than it would in a normal web server, because
 # these threads are not in a web server: they are in the bot process, beside
@@ -81,7 +82,6 @@ MAX_IN_FLIGHT = 16
 # How long a request waits for a slot before being told to come back. Long
 # enough to ride out a burst, short enough that the caller is still listening.
 IN_FLIGHT_WAIT_S = 5.0
-_IN_FLIGHT = threading.BoundedSemaphore(MAX_IN_FLIGHT)
 
 # The page is a fixed asset and was being read off disk on every single GET.
 # Cached on (mtime_ns, size) rather than for a duration, so an edit still lands
@@ -231,24 +231,6 @@ class Handler(BaseHTTPRequestHandler):
                    "application/json; charset=utf-8")
 
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler's spelling
-        if not _IN_FLIGHT.acquire(timeout=IN_FLIGHT_WAIT_S):
-            self._json(503, {"error": "busy"})
-            return
-        try:
-            self._get()
-        finally:
-            _IN_FLIGHT.release()
-
-    def do_POST(self) -> None:  # noqa: N802
-        if not _IN_FLIGHT.acquire(timeout=IN_FLIGHT_WAIT_S):
-            self._json(503, {"error": "busy"})
-            return
-        try:
-            self._post()
-        finally:
-            _IN_FLIGHT.release()
-
-    def _get(self) -> None:
         path = self.path.split("?", 1)[0]
         # The same window every POST goes through. This was the one route
         # without it, which made the cheapest request on the host — no
@@ -332,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return uid
 
-    def _post(self) -> None:
+    def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         # Uploads carry their payload as the raw body and their credential in a
         # header, because the order matters: a JSON body would have to be read
@@ -725,21 +707,59 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class _QuietServer(ThreadingHTTPServer):
-    """Same server, minus the traceback for a client that hung up.
-
-    Two defaults are overridden rather than inherited.
+    """Bounded daemon workers, without tracebacks for clients that hang up.
 
     ``request_queue_size`` is 5 in the standard library, and that is the
     ``listen()`` backlog: the sixth connection arriving before the fifth is
     accepted is dropped by the kernel — no 429, no log line, just a client that
     sees a reset. Behind a tunnel that multiplexes many requests onto one
     connection, five is a number that gets reached by ordinary traffic.
-
-    ``daemon_threads`` stays on, but the pool is no longer unbounded: see
-    ``Handler._in_flight``.
     """
 
     request_queue_size = 128
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._worker_slots: Queue[threading.Thread | None] = Queue(MAX_IN_FLIGHT)
+        for _ in range(MAX_IN_FLIGHT):
+            self._worker_slots.put_nowait(None)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        try:
+            previous = self._worker_slots.get(timeout=IN_FLIGHT_WAIT_S)
+        except Empty:
+            self._reject_busy(request)
+            return
+        # A slot is returned from inside its worker. Join before reusing it
+        # so the old and new threads cannot overlap.
+        if previous is not None:
+            previous.join()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.put_nowait(None)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.put_nowait(threading.current_thread())
+
+    def _reject_busy(self, request) -> None:
+        body = b'{"error": "busy"}'
+        try:
+            request.settimeout(IN_FLIGHT_WAIT_S)
+            request.sendall(
+                b"HTTP/1.0 503 Service Unavailable\r\n"
+                b"Connection: close\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+            )
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
 
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]

@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -34,6 +36,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -720,7 +724,53 @@ def test_concurrent_handlers_are_capped() -> None:
     _ok(webapp_server.MAX_IN_FLIGHT > 0)
     _ok(webapp_server.MAX_IN_FLIGHT <= 64,
         f"{webapp_server.MAX_IN_FLIGHT} handlers is not a cap")
-    _ok(webapp_server._IN_FLIGHT._initial_value == webapp_server.MAX_IN_FLIGHT)
+
+
+def test_http_threads_are_capped_before_request_parsing() -> None:
+    workers: Queue[threading.Thread] = Queue()
+    setup = webapp_server.Handler.setup
+
+    def track_worker(handler):
+        setup(handler)
+        workers.put_nowait(threading.current_thread())
+
+    sockets = []
+    with (
+        patch.object(webapp_server.Handler, "setup", track_worker),
+        patch.object(webapp_server, "IN_FLIGHT_WAIT_S", 0.1),
+        webapp_server.build_server("127.0.0.1", 0) as server,
+    ):
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        client = http.client.HTTPConnection(*server.server_address, timeout=5)
+        try:
+            # Idle connections occupy workers even before sending a request line.
+            active = []
+            for _ in range(webapp_server.MAX_IN_FLIGHT):
+                sockets.append(socket.create_connection(server.server_address, timeout=5))
+                active.append(workers.get(timeout=5))
+            _ok(len(set(active)) == webapp_server.MAX_IN_FLIGHT)
+            _ok(all(worker.is_alive() for worker in active))
+
+            client.request("GET", "/")
+            busy = client.getresponse()
+            _ok(busy.status == 503, f"expected 503, got {busy.status}")
+            _ok(json.loads(busy.read()) == {"error": "busy"})
+            _ok(workers.empty(), "the excess connection started an HTTP worker")
+
+            sockets.pop(0).close()
+            active[0].join(timeout=5)
+            _ok(not active[0].is_alive())
+            client.request("GET", "/", headers={"CF-Connecting-IP": "192.0.2.16"})
+            recovered = client.getresponse()
+            _ok(recovered.status == 200, f"expected 200, got {recovered.status}")
+            recovered.read()
+        finally:
+            client.close()
+            for conn in sockets:
+                conn.close()
+            server.shutdown()
+            serving.join()
 
 
 def test_the_page_itself_is_rate_limited() -> None:
