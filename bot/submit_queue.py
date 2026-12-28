@@ -1456,20 +1456,23 @@ def _set_status(job: QueueJob, status: str, **fields: Any) -> None:
         _persist_progress(job)
 
 
-def _apply_row_result(job: QueueJob, result: dict | None) -> None:
+def _apply_row_result(
+    job: QueueJob, result: dict | None, *, seq: int | None = None
+) -> None:
     """Count only real work. SKIPPED/STOPPED never inflate bad/fail (AUD-006)."""
-    st = (result or {}).get("status", "FAIL")
-    if st in ("SKIPPED", "STOPPED") or (result or {}).get("skipped"):
+    result = result or {}
+    st = result.get("status", "FAIL")
+    if st in ("SKIPPED", "STOPPED") or result.get("skipped"):
         return
+    counter = {"OK": "ok", "ALREADY": "already", "BAD_RESP": "bad"}.get(st, "fail")
+    if job.owner and seq is not None:
+        if not qj.mark_row_done(
+            job.id, seq, job.owner, job.generation,
+            counter=counter, error=str(result.get("detail") or "")[:200],
+        ):
+            raise _LeaseLost()
     job.done += 1
-    if st == "OK":
-        job.ok += 1
-    elif st == "ALREADY":
-        job.already += 1
-    elif st == "BAD_RESP":
-        job.bad += 1
-    else:
-        job.fail += 1
+    setattr(job, counter, getattr(job, counter) + 1)
 
 
 def _note_own_proxy_fail(
@@ -1585,23 +1588,22 @@ def _process_job(job: QueueJob) -> None:
     hb.start()
 
     last_edit = 0.0
-    edit_lock = threading.Lock()
 
     def _maybe_edit(force: bool = False) -> None:
         nonlocal last_edit
-        with edit_lock:
-            now = time.monotonic()
-            if (
-                force
-                or now - last_edit >= 2.0
-                or job.done == job.total
-                or job.done == 1
-            ):
+        now = time.monotonic()
+        if (
+            force
+            or now - last_edit >= 2.0
+            or job.done == job.total
+            or job.done == 1
+        ):
+            if not job.owner:
                 _persist_progress(job)
-                update_job_message(_bot, job, lang=lang)
-                last_edit = now
-            elif job.done % 5 == 0:
-                _persist_progress(job)
+            update_job_message(_bot, job, lang=lang)
+            last_edit = now
+        elif not job.owner and job.done % 5 == 0:
+            _persist_progress(job)
 
     def _limit_hit() -> bool:
         try:
@@ -1609,17 +1611,6 @@ def _process_job(job: QueueJob) -> None:
             return bot_db.get_ok_count(job.user_id, job.project_id) >= lim
         except Exception:
             return False
-
-    def _row_outcome(seq: int, result: dict) -> None:
-        """Persist one row's outcome; a fenced no-op after a lost lease."""
-        try:
-            qj.mark_row_done(
-                job.id, seq, job.owner, job.generation,
-                status="done",
-                error=str((result or {}).get("detail") or "")[:200],
-            )
-        except Exception as exc:  # noqa: BLE001
-            log(f"[queue] row done job={job.id} seq={seq}: {exc}")
 
     def _refresh_cancellation() -> None:
         saved = qj.load_job(job.id)
@@ -1670,28 +1661,32 @@ def _process_job(job: QueueJob) -> None:
         except Exception as e:
             return {"status": "FAIL", "detail": str(e)}
 
-    lease_lost = False
+    def _settle_row(seq: int, result: dict) -> None:
+        _apply_row_result(job, result, seq=seq)
+        _note_own_proxy_fail(job, result, lang=lang)
+
+    def _settle_future(seq: int, fut) -> None:
+        try:
+            result = fut.result()
+        except _LeaseLost:
+            raise
+        except Exception as e:
+            result = {"status": "FAIL", "detail": str(e)}
+        _settle_row(seq, result)
+
     try:
         if job.parallel <= 1:
             for seq, fields in seq_rows:
                 if _stop.is_set() or job.cancel_requested or job.limit_reached:
                     break
-                try:
-                    result = _one(seq, fields)
-                except _LeaseLost:
-                    lease_lost = True
-                    break
                 # skip_record ALREADY still increments job.already for UX
-                _apply_row_result(job, result)
-                _note_own_proxy_fail(job, result, lang=lang)
-                _row_outcome(seq, result)
+                _settle_row(seq, _one(seq, fields))
                 if job.cancel_requested or job.limit_reached:
                     break
                 _maybe_edit()
         else:
             idx = 0
-            in_flight: set = set()
-            counter_lock = threading.Lock()
+            in_flight = {}
             with ThreadPoolExecutor(
                 max_workers=job.parallel, thread_name_prefix=f"job{job.id}"
             ) as pool:
@@ -1705,8 +1700,8 @@ def _process_job(job: QueueJob) -> None:
                         and not job.limit_reached
                         and not _stop.is_set()
                     ):
-                        fut = pool.submit(_one, seq_rows[idx][0], seq_rows[idx][1])
-                        in_flight.add(fut)
+                        seq, fields = seq_rows[idx]
+                        in_flight[pool.submit(_one, seq, fields)] = seq
                         idx += 1
                     if not in_flight:
                         break
@@ -1718,40 +1713,13 @@ def _process_job(job: QueueJob) -> None:
                         time.sleep(0.05)
                         continue
                     for fut in done_futs:
-                        in_flight.discard(fut)
-                        try:
-                            result = fut.result()
-                        except _LeaseLost:
-                            lease_lost = True
-                            break
-                        except Exception as e:
-                            result = {"status": "FAIL", "detail": str(e)}
-                        with counter_lock:
-                            _apply_row_result(job, result)
-                            _note_own_proxy_fail(job, result, lang=lang)
+                        _settle_future(in_flight.pop(fut), fut)
                         _maybe_edit()
-                    if lease_lost:
-                        break
-                if not lease_lost:
-                    for fut in list(in_flight):
-                        try:
-                            # Requests cannot be force-cancelled safely. The
-                            # executor waits for them on context exit anyway,
-                            # so count their real result instead of recording
-                            # a timeout and later an OK.
-                            result = fut.result()
-                        except _LeaseLost:
-                            lease_lost = True
-                        except Exception as e:
-                            result = {"status": "FAIL", "detail": str(e)}
-                        with counter_lock:
-                            _apply_row_result(job, result)
-                            _note_own_proxy_fail(job, result, lang=lang)
-                    _maybe_edit(force=True)
-    finally:
-        hb_stop.set()
-
-    if lease_lost:
+                # The executor waits for these requests even after a stop.
+                for fut, seq in in_flight.items():
+                    _settle_future(seq, fut)
+                _maybe_edit(force=True)
+    except _LeaseLost:
         # Our writes were fenced out; the new owner owns the job's fate.
         # Persist nothing terminal — leave the row loop to whoever reclaimed.
         log(
@@ -1760,6 +1728,8 @@ def _process_job(job: QueueJob) -> None:
         )
         _purge_job_soon(job.id)
         return
+    finally:
+        hb_stop.set()
 
     _refresh_cancellation()
     job.finished_at = _now()

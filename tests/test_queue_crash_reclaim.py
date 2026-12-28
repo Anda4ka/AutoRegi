@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -182,6 +183,140 @@ def test_worker_crash_mid_row_is_resumed_by_next_worker() -> None:
         sq._bot = saved["bot"]
         sq.get_project = saved["gp"]
         sq.reset_runtime_state()
+
+
+def test_parallel_restart_skips_finished_rows_and_preserves_progress() -> None:
+    bot_db.init_db()
+    sq.init_schema()
+    sq.reset_runtime_state()
+    uid = 91002
+    bot_db.ensure_user(uid, "u", "U")
+    project = StubProject()
+    project.queue_parallel = 2
+    job = sq.enqueue(
+        user_id=uid, project=project, chat_id=uid, message_id=None,
+        rows=[{"handle": f"h{i}", "wallet": "0x" + f"{i:040x}"} for i in range(3)],
+    )
+
+    def _claim(owner: str) -> sq.QueueJob:
+        row = qj.claim_next_job(owner)
+        assert row is not None and row["id"] == job.id
+        claimed = sq._row_to_job(row)
+        claimed.owner, claimed.generation = owner, row["attempts"]
+        with sq._lock:
+            sq._jobs[job.id] = claimed
+        return claimed
+
+    first_started = threading.Event()
+    crash = threading.Event()
+    resumed: list[str] = []
+    progress: list[tuple[int, int]] = []
+
+    def _submit(_project, fields, _user_id):
+        handle = fields["handle"]
+        if crash.is_set():
+            resumed.append(handle)
+            if handle == "h2":
+                raise RuntimeError("submission failed")
+            return {"status": "OK"}
+        if handle == "h0":
+            first_started.set()
+            assert crash.wait(timeout=5), "job did not reach the crash point"
+            raise SystemExit("in-flight row interrupted")
+        assert first_started.wait(timeout=5), "earlier row did not start"
+        return {"status": "ALREADY"}
+
+    def _dashboard(_bot, running, **_kw):
+        if not crash.is_set() and running.done == 1:
+            crash.set()
+            raise SystemExit("simulated process crash")
+        if crash.is_set():
+            progress.append((running.done, running.total))
+
+    with (
+        patch.object(sq, "get_project", return_value=project),
+        patch.object(sq, "_submit_fn", _submit),
+        patch.object(sq, "_bot", FakeBot()),
+        patch.object(sq, "_stop", threading.Event()),
+        patch.object(sq, "update_job_message", _dashboard),
+    ):
+        try:
+            sq._process_job(_claim("before-crash"))
+        except SystemExit as exc:
+            assert str(exc) == "simulated process crash"
+        else:
+            raise AssertionError("job did not crash")
+
+        with sq._lock:
+            sq._jobs.clear()
+        with bot_db.db() as conn:
+            conn.execute(
+                "UPDATE submit_jobs SET lease_until=? WHERE id=?",
+                ("2000-01-01T00:00:00+00:00", job.id),
+            )
+        sq._process_job(_claim("after-crash"))
+
+    saved = qj.load_job(job.id)
+    assert sorted(resumed) == ["h0", "h2"]
+    assert progress[0] == (1, 3)
+    assert progress[-1] == (3, 3)
+    assert all(done <= total for done, total in progress)
+    assert saved is not None
+    assert (saved["status"], saved["done"], saved["total"]) == ("done", 3, 3)
+    assert (saved["ok"], saved["already"], saved["fail"], saved["bad"]) == (1, 1, 1, 0)
+
+
+def test_parallel_restart_after_draining_last_rows_has_no_work_left() -> None:
+    bot_db.init_db()
+    sq.init_schema()
+    sq.reset_runtime_state()
+    uid = 91003
+    bot_db.ensure_user(uid, "u", "U")
+    project = StubProject()
+    project.queue_parallel = 2
+    job = sq.enqueue(
+        user_id=uid, project=project, chat_id=uid, message_id=None,
+        rows=[{"handle": f"h{i}", "wallet": "0x" + f"{i:040x}"} for i in range(2)],
+    )
+
+    stop = threading.Event()
+    entered = threading.Barrier(2, action=stop.set, timeout=5)
+
+    def _submit(*_args):
+        entered.wait()
+        return {"status": "OK"}
+
+    with (
+        patch.object(sq, "get_project", return_value=project),
+        patch.object(sq, "_submit_fn", _submit),
+        patch.object(sq, "_bot", FakeBot()),
+        patch.object(sq, "_stop", stop),
+        patch.object(sq, "update_job_message"),
+    ):
+        first = qj.claim_next_job("before-stop")
+        assert first is not None and first["id"] == job.id
+        running = sq._row_to_job(first)
+        running.owner, running.generation = "before-stop", first["attempts"]
+        sq._process_job(running)
+        assert stop.is_set() and running.status == "running"
+
+        with bot_db.db() as conn:
+            conn.execute(
+                "UPDATE submit_jobs SET lease_until=? WHERE id=?",
+                ("2000-01-01T00:00:00+00:00", job.id),
+            )
+        stop.clear()
+        second = qj.claim_next_job("after-stop")
+        assert second is not None and second["id"] == job.id
+        recovered = sq._row_to_job(second)
+        recovered.owner, recovered.generation = "after-stop", second["attempts"]
+        with patch.object(sq, "_submit_fn") as submit:
+            sq._process_job(recovered)
+            submit.assert_not_called()
+
+    saved = qj.load_job(job.id)
+    assert saved is not None
+    assert (saved["status"], saved["done"], saved["ok"], saved["total"]) == ("done", 2, 2, 2)
 
 
 def main() -> None:
