@@ -1621,12 +1621,19 @@ def _process_job(job: QueueJob) -> None:
         except Exception as exc:  # noqa: BLE001
             log(f"[queue] row done job={job.id} seq={seq}: {exc}")
 
+    def _refresh_cancellation() -> None:
+        saved = qj.load_job(job.id)
+        if saved and saved["cancel_requested"]:
+            job.detail = saved["detail"] or job.detail
+            job.cancel_requested = True
+
     def _one(seq: int, fields: dict) -> dict:
         # Fence BEFORE the HTTP call: a False here means the lease was lost
         # and another worker owns this row now — do not send anything.
         if job.owner:
             if not qj.mark_row_running(job.id, seq, job.owner, job.generation):
                 raise _LeaseLost()
+        _refresh_cancellation()
         if job.cancel_requested or job.limit_reached or _stop.is_set():
             # AUD-006: not a real BAD_RESP — was never submitted
             return {"status": "SKIPPED", "detail": "job_stopped", "skipped": True}
@@ -1654,7 +1661,10 @@ def _process_job(job: QueueJob) -> None:
                 }
         try:
             result = _submit_fn(project, fields, job.user_id) or {}
-            if result.get("limit_reached") or result.get("detail") == "ok_limit_reached":
+            if result.get("project_disabled"):
+                job.detail = result["detail"]
+                job.cancel_requested = True
+            elif result.get("limit_reached") or result.get("detail") == "ok_limit_reached":
                 job.limit_reached = True
             return result
         except Exception as e:
@@ -1751,6 +1761,7 @@ def _process_job(job: QueueJob) -> None:
         _purge_job_soon(job.id)
         return
 
+    _refresh_cancellation()
     job.finished_at = _now()
     if _stop.is_set() and not job.cancel_requested:
         # Process/service shutdown is not a user cancellation. Leave the job

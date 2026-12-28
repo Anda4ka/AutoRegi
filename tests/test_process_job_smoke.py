@@ -18,6 +18,9 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -44,6 +47,7 @@ from bot import config  # noqa: E402
 from bot import db as bot_db  # noqa: E402
 from bot import limits as bot_limits  # noqa: E402
 from bot import submit_queue as sq  # noqa: E402
+import tgbot as tg  # noqa: E402
 
 config.DB_PATH = _TMP / "t.db"
 bot_db.DB_PATH = _TMP / "t.db"  # type: ignore[attr-defined]
@@ -159,6 +163,68 @@ def test_job_never_dies_with_a_python_error() -> None:
         _ok(job.status != "error", f"job errored: {job.detail}")
         for marker in ("not defined", "nameerror", "attributeerror", "traceback"):
             _ok(marker not in detail, f"python-level failure leaked: {job.detail}")
+
+
+@pytest.mark.parametrize("disable_at", ["first_submit", "rate_limiter"])
+def test_admin_disable_stops_running_job(monkeypatch, disable_at) -> None:
+    uid = 80106
+    project = StubProject(f"stub_{disable_at}", queue_parallel=1)
+    project.allow_direct = False
+    project.max_delay = 0
+    bot_db.init_db()
+    sq.init_schema()
+    bot_db.ensure_user(uid, "u", "U")
+
+    submitted = []
+
+    def submit(fields, **_kwargs):
+        submitted.append(fields["handle"])
+        if disable_at == "first_submit" and len(submitted) == 1:
+            tg._admin_disable_project(1, project.id)
+        return {"status": "OK", "detail": "stub"}
+
+    def acquire():
+        if disable_at == "rate_limiter" and not bot_db.is_project_runtime_disabled(project.id):
+            tg._admin_disable_project(1, project.id)
+
+    project.submit = submit
+    monkeypatch.setattr(tg, "_active_bot", None, raising=False)
+    monkeypatch.setattr(tg, "get_project", lambda _pid, **_kw: project)
+    monkeypatch.setattr(tg, "get_proxies", lambda: [])
+    monkeypatch.setattr(tg.bot_project_health, "get_cached", lambda _pid: None)
+    monkeypatch.setattr(
+        tg.user_proxies_mod, "resolve_proxies",
+        lambda *_a, **_kw: SimpleNamespace(source="own", proxies=["stub"]),
+    )
+    monkeypatch.setattr(tg._http_rate_limiter, "acquire", acquire)
+    monkeypatch.setattr(sq, "get_project", lambda _pid, **_kw: project)
+    monkeypatch.setattr(sq, "_submit_fn", tg.queue_submit_one)
+    monkeypatch.setattr(sq, "_bot", FakeBot())
+
+    rows = [{"handle": f"h{i}", "wallet": "0x" + f"{i:040x}"} for i in range(3)]
+    queued = sq.enqueue(
+        user_id=uid, project=project, chat_id=uid, message_id=None, rows=rows
+    )
+    claimed = sq.qj.claim_next_job("test-worker")
+    assert claimed is not None and claimed["id"] == queued.id
+    job = sq._row_to_job(claimed)
+    job.owner = "test-worker"
+    job.generation = claimed["attempts"]
+    monkeypatch.setitem(sq._jobs, job.id, job)
+
+    try:
+        sq._process_job(job)
+        saved = sq.qj.load_job(job.id)
+        expected = ["h0"] if disable_at == "first_submit" else []
+        assert submitted == expected
+        assert saved["cancel_requested"] == 1
+        assert saved["status"] == "cancelled"
+        assert saved["detail"] == "project disabled by admin"
+        assert saved["done"] == saved["ok"] == len(expected)
+        assert saved["bad"] == saved["fail"] == 0
+        assert bot_db.get_ok_count(uid, project.id) == len(expected)
+    finally:
+        bot_db.set_project_runtime_disabled(project.id, False, admin_id=1)
 
 
 def main() -> None:
